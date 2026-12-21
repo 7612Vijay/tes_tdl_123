@@ -38,6 +38,9 @@ TALLY_URL = os.getenv("TALLY_URL")
 username = os.getenv("TALLY_USERNAME")
 password = os.getenv("TALLY_PASSWORD")
 
+# Optional: exact company name if more than one company is open
+COMPANY_NAME = os.getenv("TALLY_COMPANY", "")
+
 
 # ==================================================
 # DATABASE TABLE HELPERS
@@ -109,28 +112,28 @@ def parse_date(value):
 # SAFE TALLY AMOUNT PARSER
 # ==================================================
 
-def parse_tally_amount(value):
+def parse_tally_amount(value, dr_is_negative=True):
 
     if value is None:
         return Decimal("0")
 
-    value = str(value).strip()
+    value = str(value).strip().replace("\u00a0", " ")
 
     if not value:
         return Decimal("0")
 
-    value = value.replace(",", "")
-    value = value.replace("\u00a0", " ")
-    value = value.replace("₹", "")
-    value = value.replace("Rs.", "")
-    value = value.replace("Rs", "")
+    for token in (",", "₹", "Rs.", "Rs"):
+        value = value.replace(token, "")
+
     value = value.strip()
 
-    # Remove Dr / Cr suffix
-    if value.lower().endswith(("dr", "cr")):
+    lower_val = value.lower()
+    is_dr = lower_val.endswith("dr")
+    is_cr = lower_val.endswith("cr")
+
+    if is_dr or is_cr:
         value = value[:-2].strip()
 
-    # Parentheses indicate negative amount
     is_negative = value.startswith("(") and value.endswith(")")
 
     if is_negative:
@@ -139,7 +142,14 @@ def parse_tally_amount(value):
     try:
         amount = Decimal(value)
 
-        return -amount if is_negative else amount
+        if is_negative:
+            amount = -amount
+        elif is_dr and dr_is_negative:
+            amount = -abs(amount)
+        elif is_cr and dr_is_negative:
+            amount = abs(amount)
+
+        return amount
 
     except InvalidOperation:
         return Decimal("0")
@@ -179,8 +189,13 @@ def tally_request(xml_request):
             f"Invalid Tally XML response: {str(exc)}"
         )
 
-    if root.findtext(".//HEADER/STATUS") == "0":
-        raise RuntimeError("Tally XML request failed")
+    status = root.findtext(".//HEADER/STATUS")
+    line_error = root.findtext(".//LINEERROR")
+
+    if status == "0" or line_error:
+        raise RuntimeError(
+            f"Tally XML request failed: {line_error or 'STATUS 0'}"
+        )
 
     return root
 
@@ -188,6 +203,14 @@ def tally_request(xml_request):
 # ==================================================
 # XML REQUEST BUILDER (COLLECTION)
 # ==================================================
+
+def company_tag():
+
+    if COMPANY_NAME:
+        return f"<SVCURRENTCOMPANY>{COMPANY_NAME}</SVCURRENTCOMPANY>"
+
+    return ""
+
 
 def build_collection_xml(
     collection_name,
@@ -215,6 +238,7 @@ def build_collection_xml(
         <DESC>
             <STATICVARIABLES>
                 <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+                {company_tag()}
                 <SVFROMDATE TYPE="Date">{tally_from}</SVFROMDATE>
                 <SVTODATE TYPE="Date">{tally_to}</SVTODATE>
             </STATICVARIABLES>
@@ -234,75 +258,123 @@ def build_collection_xml(
 
 
 # ==================================================
-# EXTRACT RECORDS
+# 1. EBIT FETCHER (ONE DATE RANGE)
 # ==================================================
 
-def extract_records(root, object_tag):
+def build_pnl_xml(tally_from, tally_to):
+
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<ENVELOPE>
+    <HEADER>
+        <TALLYREQUEST>Export Data</TALLYREQUEST>
+    </HEADER>
+    <BODY>
+        <EXPORTDATA>
+            <REQUESTDESC>
+                <REPORTNAME>Profit and Loss</REPORTNAME>
+                <STATICVARIABLES>
+                    <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+                    {company_tag()}
+                    <SVFROMDATE>{tally_from}</SVFROMDATE>
+                    <SVTODATE>{tally_to}</SVTODATE>
+                    <EXPLODEFLAG>No</EXPLODEFLAG>
+                </STATICVARIABLES>
+            </REQUESTDESC>
+        </EXPORTDATA>
+    </BODY>
+</ENVELOPE>"""
+
+
+def extract_net_profit_from_pnl(pnl_root):
+    """
+    Read <DSPACCNAME> / <PLAMT> pairs from Tally's Profit & Loss XML.
+    Uses the explicit Nett Profit / Nett Loss row when present,
+    otherwise sums all top-level rows (BSMAINAMT).
+    Credits are positive, debits are negative.
+    """
+
+    envelope = pnl_root if pnl_root.tag == "ENVELOPE" else pnl_root.find(".//ENVELOPE")
+
+    if envelope is None:
+        envelope = pnl_root
+
+    pnl_rows = []
+    current_label = None
+
+    for elem in list(envelope):
+
+        if elem.tag == "DSPACCNAME":
+
+            disp = elem.findtext("DSPDISPNAME")
+            current_label = disp.strip() if disp else ""
+
+        elif elem.tag == "PLAMT" and current_label is not None:
+
+            pnl_rows.append({
+                "label": current_label,
+                "main_amt": parse_tally_amount(elem.findtext("BSMAINAMT")),
+                "sub_amt": parse_tally_amount(elem.findtext("PLSUBAMT")),
+            })
+
+            current_label = None
+
+    if not pnl_rows:
+        raise RuntimeError(
+            "No <DSPACCNAME>/<PLAMT> rows found in Tally P&L XML."
+        )
+
+    for row in pnl_rows:
+
+        label = row["label"].lower()
+
+        if label in ("nett profit", "net profit", "nett loss", "net loss"):
+
+            amt = (
+                row["main_amt"]
+                if row["main_amt"] != Decimal("0")
+                else row["sub_amt"]
+            )
+
+            return (-abs(amt) if "loss" in label else abs(amt)), pnl_rows
+
+    net_profit = sum((r["main_amt"] for r in pnl_rows), Decimal("0"))
+
+    return net_profit, pnl_rows
+
+
+def extract_interest_ledgers(root):
 
     records = []
 
-    for obj in root.findall(f".//DATA//{object_tag}"):
+    for obj in root.findall(".//DATA//LEDGER"):
 
-        name = obj.attrib.get("NAME")
+        name = obj.attrib.get("NAME") or obj.findtext("NAME")
 
         if not name:
-            name = obj.findtext("NAME")
+            continue
 
-        closing_balance = obj.findtext("CLOSINGBALANCE")
+        nett_val = obj.findtext("NETT")
+        closing_val = obj.findtext("CLOSINGBALANCE")
 
-        if name:
+        raw_val = nett_val if (nett_val and nett_val.strip()) else closing_val
 
-            records.append({
-                "name": name.strip(),
-                "closing_balance": parse_tally_amount(closing_balance)
-            })
+        records.append({
+            "name": name.strip(),
+            "period_amount": parse_tally_amount(raw_val)
+        })
 
     return records
 
 
-def fetch_group_balances(tally_from, tally_to, collection_name):
+def fetch_ebit_values(from_date, to_date):
 
-    xml_request = build_collection_xml(
-        collection_name=collection_name,
-        object_type="Group",
-        tally_from=tally_from,
-        tally_to=tally_to,
-        native_methods=["Name", "ClosingBalance"]
-    )
+    tally_from = from_date.strftime("%d-%b-%Y")
+    tally_to = to_date.strftime("%d-%b-%Y")
 
-    root = tally_request(xml_request)
+    # Net profit straight from Tally's own Profit & Loss report
+    pnl_root = tally_request(build_pnl_xml(tally_from, tally_to))
 
-    return {
-        r["name"]: r["closing_balance"]
-        for r in extract_records(root, "GROUP")
-    }
-
-
-# ==================================================
-# 1. EBIT FETCHER (ONE DATE RANGE)
-# ==================================================
-
-def fetch_ebit_values(tally_from, tally_to):
-
-    group_balances = fetch_group_balances(
-        tally_from,
-        tally_to,
-        "EBITGroupCollection"
-    )
-
-    zero = Decimal("0")
-
-    direct_incomes = group_balances.get("Direct Incomes", zero)
-    indirect_incomes = group_balances.get("Indirect Incomes", zero)
-    sales = group_balances.get("Sales Accounts", zero)
-    direct_expenses = group_balances.get("Direct Expenses", zero)
-    indirect_expenses = group_balances.get("Indirect Expenses", zero)
-    purchase = group_balances.get("Purchase Accounts", zero)
-
-    net_profit = abs(
-        (direct_incomes + indirect_incomes + sales)
-        - (direct_expenses + indirect_expenses + purchase)
-    )
+    net_profit, _ = extract_net_profit_from_pnl(pnl_root)
 
     # Interest ledgers under Indirect Expenses
     interest_xml = build_collection_xml(
@@ -310,7 +382,7 @@ def fetch_ebit_values(tally_from, tally_to):
         object_type="Ledger",
         tally_from=tally_from,
         tally_to=tally_to,
-        native_methods=["Name", "Parent", "ClosingBalance"],
+        native_methods=["Name", "Parent", "Nett", "ClosingBalance"],
         extra_tags=(
             "                        <CHILDOF>Indirect Expenses</CHILDOF>\n"
             "                        <BELONGSTO>Yes</BELONGSTO>"
@@ -319,16 +391,18 @@ def fetch_ebit_values(tally_from, tally_to):
 
     interest_root = tally_request(interest_xml)
 
-    interest_total = sum(
+    interest_signed = sum(
         (
-            ledger["closing_balance"]
-            for ledger in extract_records(interest_root, "LEDGER")
+            ledger["period_amount"]
+            for ledger in extract_interest_ledgers(interest_root)
             if "interest" in ledger["name"].lower()
         ),
-        zero
+        Decimal("0")
     )
 
-    interest_value = abs(interest_total)
+    # Interest is a debit (negative), so flip the sign to add it back
+    interest_value = -interest_signed
+
     ebit = net_profit + interest_value
 
     return {
@@ -342,20 +416,38 @@ def fetch_ebit_values(tally_from, tally_to):
 # 2. SELECTED BS FETCHER (ONE DATE RANGE)
 # ==================================================
 
-def fetch_bs_values(tally_from, tally_to):
+def fetch_bs_values(from_date, to_date):
 
-    group_balances = fetch_group_balances(
-        tally_from,
-        tally_to,
-        "GroupCollection"
+    tally_from = from_date.strftime("%Y%m%d")
+    tally_to = to_date.strftime("%Y%m%d")
+
+    xml_request = build_collection_xml(
+        collection_name="GroupCollection",
+        object_type="Group",
+        tally_from=tally_from,
+        tally_to=tally_to,
+        native_methods=["Name", "ClosingBalance"]
     )
+
+    root = tally_request(xml_request)
+
+    balances = {}
+
+    for group in root.findall(".//DATA//GROUP"):
+
+        name = group.attrib.get("NAME") or group.findtext("NAME")
+
+        if name:
+            balances[name.strip()] = parse_tally_amount(
+                group.findtext("CLOSINGBALANCE")
+            )
 
     zero = Decimal("0")
 
     return {
-        "Bank Accounts": float(group_balances.get("Bank Accounts", zero)),
-        "Cash-in-hand": float(group_balances.get("Cash-in-hand", zero)),
-        "Sundry Creditors": float(group_balances.get("Sundry Creditors", zero))
+        "Bank Accounts": float(balances.get("Bank Accounts", zero)),
+        "Cash-in-hand": float(balances.get("Cash-in-hand", zero)),
+        "Sundry Creditors": float(balances.get("Sundry Creditors", zero))
     }
 
 
@@ -373,23 +465,13 @@ def execute_report(
     file_name=None
 ):
 
-    # ----------------------------------------------
-    # NORMALIZE OPTIONAL FILE NAME
-    # ----------------------------------------------
-
     file_name = file_name.strip() if file_name else None
 
-    # ----------------------------------------------
-    # CHECK TABLE BEFORE TALLY REQUEST
-    # ----------------------------------------------
-
+    # Check table before any Tally request
     if file_name:
         file_name = check_table_exists(file_name)
 
-    # ----------------------------------------------
-    # VALIDATE DATES
-    # ----------------------------------------------
-
+    # Validate dates
     start = parse_date(start_date)
     end = parse_date(end_date)
 
@@ -403,10 +485,7 @@ def execute_report(
             "Mode must be single or loop"
         )
 
-    # ----------------------------------------------
-    # CREATE DATE RANGES
-    # ----------------------------------------------
-
+    # Create date ranges
     if mode == "single":
 
         date_ranges = [(start, end)]
@@ -420,18 +499,12 @@ def execute_report(
             date_ranges.append((current, current))
             current += timedelta(days=1)
 
-    # ----------------------------------------------
-    # EXECUTE TALLY REQUESTS
-    # ----------------------------------------------
-
+    # Execute Tally requests (fetchers receive date objects)
     all_rows = []
 
     for from_date, to_date in date_ranges:
 
-        values = fetcher(
-            from_date.strftime("%Y%m%d"),
-            to_date.strftime("%Y%m%d")
-        )
+        values = fetcher(from_date, to_date)
 
         row = {
             "From Date": from_date.strftime("%d-%b-%Y"),
@@ -442,21 +515,13 @@ def execute_report(
 
         all_rows.append(row)
 
-    # ----------------------------------------------
-    # CREATE DATAFRAME
-    # ----------------------------------------------
-
-    expected_columns = ["From Date", "To Date"] + value_columns
-
+    # Create DataFrame
     df = pd.DataFrame(
         all_rows,
-        columns=expected_columns
+        columns=["From Date", "To Date"] + value_columns
     )
 
-    # ----------------------------------------------
-    # OPTIONAL DATABASE SAVE
-    # ----------------------------------------------
-
+    # Optional database save
     saved_to_database = False
     saved_table_name = None
 
@@ -469,10 +534,6 @@ def execute_report(
 
         saved_to_database = True
         saved_table_name = file_name
-
-    # ----------------------------------------------
-    # RETURN JSON RESPONSE
-    # ----------------------------------------------
 
     return {
         "status": "success",
@@ -503,7 +564,7 @@ def execute_report(
 
 def get_ebit_interest_report(
     start_date="1-Apr-2025",
-    end_date="1-Mar-2026",
+    end_date="31-Mar-2026",
     mode="single",
     file_name=None
 ):
@@ -536,7 +597,7 @@ def get_ebit_interest_report(
 
 def get_selected_bs_balances(
     start_date="1-Apr-2025",
-    end_date="1-Mar-2026",
+    end_date="31-Mar-2026",
     mode="single",
     file_name=None
 ):
