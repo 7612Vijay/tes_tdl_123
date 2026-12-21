@@ -444,10 +444,18 @@ def fetch_bs_values(from_date, to_date):
 
     zero = Decimal("0")
 
+    bank = balances.get("Bank Accounts", zero)
+    cash = balances.get("Cash-in-hand", zero)
+    creditors = balances.get("Sundry Creditors", zero)
+
+    # Cash + Bank as positive amounts, then subtract from Sundry Creditors
+    total = creditors - (abs(bank) + abs(cash))
+
     return {
-        "Bank Accounts": float(balances.get("Bank Accounts", zero)),
-        "Cash-in-hand": float(balances.get("Cash-in-hand", zero)),
-        "Sundry Creditors": float(balances.get("Sundry Creditors", zero))
+        "Bank Accounts": float(bank),
+        "Cash-in-hand": float(cash),
+        "Sundry Creditors": float(creditors),
+        "Total": float(total)
     }
 
 
@@ -611,7 +619,7 @@ def get_selected_bs_balances(
 
             report_id="BSSelectedGroupsReport",
             fetcher=fetch_bs_values,
-            value_columns=["Bank Accounts", "Cash-in-hand", "Sundry Creditors"],
+            value_columns=["Bank Accounts", "Cash-in-hand", "Sundry Creditors","Total"],
 
             file_name=file_name
         )
