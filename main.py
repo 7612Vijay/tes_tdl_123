@@ -114,3 +114,46 @@ def selected_bs_balances(
             status_code=409,
             detail=str(exc)
         )
+# Paste this at the END of main.py
+
+# ==================================================
+# 3. DPO REPORT
+# ==================================================
+
+@app.post("/dpo-report/")
+def dpo_report(
+
+    file_name: str | None = Query(None),
+
+    start_date: str = Query("1-Apr-2025"),
+
+    end_date: str = Query("31-Mar-2026"),
+
+    mode: Literal["single", "loop"] = Query("single")
+
+):
+
+    try:
+
+        result = repo.get_dpo_report(
+            start_date=start_date,
+            end_date=end_date,
+            mode=mode,
+            file_name=file_name
+        )
+
+        if result.get("status") == "error":
+
+            raise HTTPException(
+                status_code=400,
+                detail=result["message"]
+            )
+
+        return result
+
+    except FileExistsError as exc:
+
+        raise HTTPException(
+            status_code=409,
+            detail=str(exc)
+        )

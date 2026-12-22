@@ -175,7 +175,13 @@ def tally_request(xml_request):
 
         response.raise_for_status()
 
-        root = ET.fromstring(response.content)
+        raw = response.content.decode("utf-8", errors="replace")
+
+        # Remove control characters that XML does not allow
+        raw = re.sub(r"&#([0-8]|1[124-9]|2\d|3[01]);", "", raw)
+        raw = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw)
+
+        root = ET.fromstring(raw)
 
     except requests.RequestException as exc:
 
@@ -620,6 +626,134 @@ def get_selected_bs_balances(
             report_id="BSSelectedGroupsReport",
             fetcher=fetch_bs_values,
             value_columns=["Bank Accounts", "Cash-in-hand", "Sundry Creditors","Total"],
+
+            file_name=file_name
+        )
+
+    except (ValueError, RuntimeError) as exc:
+
+        return {
+            "status": "error",
+            "message": str(exc)
+        }
+
+
+
+    # Paste this at the END of repo.py
+
+# ==================================================
+# 3. DPO FETCHER (ONE DATE RANGE)
+# ==================================================
+
+def fetch_group_ledgers(group_name, tally_from, tally_to):
+
+    xml_request = build_collection_xml(
+        collection_name="DPOLedgers",
+        object_type="Ledger",
+        tally_from=tally_from,
+        tally_to=tally_to,
+        native_methods=["Name", "OpeningBalance", "ClosingBalance"],
+        extra_tags=(
+            f"                        <CHILDOF>{group_name}</CHILDOF>\n"
+            "                        <BELONGSTO>Yes</BELONGSTO>"
+        )
+    )
+
+    root = tally_request(xml_request)
+
+    # Credit is positive, debit is negative
+    return [
+        {
+            "opening": parse_tally_amount(ledger.findtext("OPENINGBALANCE")),
+            "closing": parse_tally_amount(ledger.findtext("CLOSINGBALANCE"))
+        }
+        for ledger in root.findall(".//DATA//LEDGER")
+    ]
+
+
+def fetch_purchase_total(tally_from, tally_to):
+
+    xml_request = build_collection_xml(
+        collection_name="DPOPurchases",
+        object_type="Voucher",
+        tally_from=tally_from,
+        tally_to=tally_to,
+        native_methods=["Date", "VoucherTypeName", "Amount"],
+        extra_tags="                        <FILTER>DPOType, DPORange, DPOValid</FILTER>"
+    )
+
+    formulae = """
+                    <SYSTEM TYPE="Formulae" NAME="DPOType">$$IsPurchase:$VoucherTypeName</SYSTEM>
+                    <SYSTEM TYPE="Formulae" NAME="DPORange">$Date &gt;= ##SVFromDate AND $Date &lt;= ##SVToDate</SYSTEM>
+                    <SYSTEM TYPE="Formulae" NAME="DPOValid">NOT $IsCancelled AND NOT $IsOptional</SYSTEM>"""
+
+    xml_request = xml_request.replace("</COLLECTION>", "</COLLECTION>" + formulae)
+
+    root = tally_request(xml_request)
+
+    return sum(
+        (
+            abs(parse_tally_amount(voucher.findtext("AMOUNT")))
+            for voucher in root.findall(".//DATA//VOUCHER")
+        ),
+        Decimal("0")
+    )
+
+
+def fetch_dpo_values(from_date, to_date):
+
+    tally_from = from_date.strftime("%Y%m%d")
+    tally_to = to_date.strftime("%Y%m%d")
+
+    days = (to_date - from_date).days + 1
+    zero = Decimal("0")
+
+    creditors = fetch_group_ledgers("Sundry Creditors", tally_from, tally_to)
+    indirect = fetch_group_ledgers("Indirect Expenses", tally_from, tally_to)
+
+    payables = sum((abs(r["closing"]) for r in creditors), zero)
+    purchases = fetch_purchase_total(tally_from, tally_to)
+
+    # Expenses are debits (negative), so opening - closing is positive
+    expenses = sum((r["opening"] - r["closing"] for r in indirect), zero)
+
+    denominator = purchases + expenses
+
+    dpo = (
+        round(float(payables / denominator * days), 2)
+        if denominator > 0 else None
+    )
+
+    return {
+        "Days": days,
+        "Closing Payables": float(payables),
+        "Purchases": float(purchases),
+        "Indirect Expenses": float(expenses),
+        "DPO": dpo
+    }
+
+
+# ==================================================
+# 3. DPO REPORT
+# ==================================================
+
+def get_dpo_report(
+    start_date="1-Apr-2025",
+    end_date="31-Mar-2026",
+    mode="single",
+    file_name=None
+):
+
+    try:
+
+        return execute_report(
+            start_date=start_date,
+            end_date=end_date,
+            mode=mode,
+
+            report_id="DPOReport",
+            fetcher=fetch_dpo_values,
+            value_columns=["Days", "Closing Payables", "Purchases", "Indirect Expenses", "DPO"],
 
             file_name=file_name
         )
